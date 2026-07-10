@@ -1,0 +1,36 @@
+[package]
+name = "webdataset-py"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Python bindings for the webdataset Rust crate."
+readme = "../../README.md"
+keywords = ["webdataset", "dataset", "python", "pyo3"]
+categories = ["api-bindings", "encoding", "filesystem"]
+
+[lib]
+name = "webdataset_rs"
+crate-type = ["cdylib"]
+
+[features]
+default = ["gzip"]
+abi3-py39 = ["pyo3/abi3-py39"]
+bzip2 = ["webdataset/bzip2"]
+cbor = ["webdataset/cbor"]
+extension-module = ["pyo3/extension-module"]
+gzip = ["webdataset/gzip"]
+http = ["webdataset/http"]
+image = ["webdataset/image"]
+msgpack = ["webdataset/msgpack"]
+numpy = ["webdataset/numpy"]
+pipe-command = ["webdataset/pipe-command"]
+xz = ["webdataset/xz"]
+
+[dependencies]
+pyo3.workspace = true
+webdataset.workspace = true
+
+[lints]
+workspace = true

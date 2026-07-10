@@ -1,0 +1,39 @@
+[package]
+name = "webdataset"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Rust reader and writer for WebDataset tar shards."
+readme = "../../README.md"
+keywords = ["webdataset", "dataset", "tar", "streaming"]
+categories = ["encoding", "filesystem"]
+
+[features]
+default = ["gzip"]
+bzip2 = ["dep:bzip2"]
+cbor = ["dep:ciborium"]
+gzip = ["dep:flate2"]
+http = ["dep:ureq"]
+image = ["dep:image"]
+msgpack = ["dep:rmp-serde"]
+numpy = ["dep:npyz", "npyz/npz"]
+pipe-command = []
+xz = ["dep:xz2"]
+
+[dependencies]
+bzip2 = { workspace = true, optional = true }
+ciborium = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+npyz = { workspace = true, optional = true }
+rand.workspace = true
+rmp-serde = { workspace = true, optional = true }
+serde_json.workspace = true
+tar.workspace = true
+ureq = { workspace = true, optional = true }
+xz2 = { workspace = true, optional = true }
+
+[lints]
+workspace = true
