@@ -460,7 +460,7 @@ impl TarWriterBuilder {
         let compression = self.resolve_compression()?;
         let file =
             File::create(&self.path).map_err(|source| Error::io("creating tar shard", source))?;
-        Ok(TarWriter::new(file, compression, self.options()))
+        Ok(self.build_from_writer_with_compression(file, compression))
     }
 
     /// Opens the writer as a boxed stream.
@@ -474,7 +474,21 @@ impl TarWriterBuilder {
     pub fn build_boxed(self) -> Result<TarWriter<Box<dyn Write>>> {
         let compression = self.resolve_compression()?;
         let writer = crate::shard::open_write(self.path.to_string_lossy())?;
-        Ok(TarWriter::new(writer, compression, self.options()))
+        Ok(self.build_from_writer_with_compression(writer, compression))
+    }
+
+    /// Opens the writer around an existing output stream.
+    ///
+    /// Compression is resolved from this builder in the same way as [`Self::build`].
+    /// This lets callers compose buffering, hashing, or other [`Write`] adapters
+    /// while retaining the builder's tar metadata and compression options.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the configured compression is not enabled.
+    pub fn build_from_writer<W: Write>(self, writer: W) -> Result<TarWriter<W>> {
+        let compression = self.resolve_compression()?;
+        Ok(self.build_from_writer_with_compression(writer, compression))
     }
 
     fn resolve_compression(&self) -> Result<Compression> {
@@ -499,6 +513,14 @@ impl TarWriterBuilder {
 
     fn require_xz(path: &Path) -> Result<Compression> {
         xz_compression(path)
+    }
+
+    fn build_from_writer_with_compression<W: Write>(
+        self,
+        writer: W,
+        compression: Compression,
+    ) -> TarWriter<W> {
+        TarWriter::new(writer, compression, self.options())
     }
 }
 
@@ -631,12 +653,35 @@ impl<W: Write> Sink<W> {
         match self {
             Self::Plain(writer) => writer.flush(),
             #[cfg(feature = "bzip2")]
-            Self::Bzip2(writer) => writer.try_finish(),
+            Self::Bzip2(writer) => {
+                writer.try_finish()?;
+                writer.get_mut().flush()
+            }
             #[cfg(feature = "gzip")]
-            Self::Gzip(writer) => writer.try_finish(),
+            Self::Gzip(writer) => {
+                writer.try_finish()?;
+                writer.get_mut().flush()
+            }
             #[cfg(feature = "xz")]
-            Self::Xz(writer) => writer.try_finish(),
+            Self::Xz(writer) => {
+                writer.try_finish()?;
+                writer.get_mut().flush()
+            }
         }
+    }
+
+    fn into_inner(self) -> io::Result<W> {
+        let mut writer = match self {
+            Self::Plain(writer) => writer,
+            #[cfg(feature = "bzip2")]
+            Self::Bzip2(writer) => writer.finish()?,
+            #[cfg(feature = "gzip")]
+            Self::Gzip(writer) => writer.finish()?,
+            #[cfg(feature = "xz")]
+            Self::Xz(writer) => writer.finish()?,
+        };
+        writer.flush()?;
+        Ok(writer)
     }
 }
 
@@ -668,7 +713,7 @@ impl<W: Write> Write for Sink<W> {
 
 /// Writes `WebDataset` samples to a tar stream.
 pub struct TarWriter<W: Write> {
-    archive: ::tar::Builder<Sink<W>>,
+    archive: Option<::tar::Builder<Sink<W>>>,
     options: TarWriterOptions,
     finished: bool,
 }
@@ -693,7 +738,7 @@ impl TarWriter<File> {
 impl<W: Write> TarWriter<W> {
     fn new(writer: W, compression: Compression, options: TarWriterOptions) -> Self {
         Self {
-            archive: ::tar::Builder::new(Sink::new(writer, compression)),
+            archive: Some(::tar::Builder::new(Sink::new(writer, compression))),
             options,
             finished: false,
         }
@@ -757,15 +802,41 @@ impl<W: Write> TarWriter<W> {
             return Ok(());
         }
 
-        self.archive
+        let archive = self.archive_mut()?;
+        archive
             .finish()
             .map_err(|source| Error::io("finishing tar shard", source))?;
-        self.archive
+        archive
             .get_mut()
             .try_finish()
             .map_err(|source| Error::io("finishing tar compression", source))?;
         self.finished = true;
         Ok(())
+    }
+
+    /// Finishes the tar stream and returns the underlying output stream.
+    ///
+    /// This writes the tar footer, finishes any configured compression stream,
+    /// and flushes an uncompressed stream before returning it. Unlike dropping
+    /// the writer, all finalization failures are returned to the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the tar footer, compression footer, or output
+    /// stream cannot be written or flushed.
+    pub fn into_inner(mut self) -> Result<W> {
+        let archive = self
+            .archive
+            .take()
+            .ok_or_else(|| Error::invalid_config("tar writer stream has already been consumed"))?;
+        let sink = archive
+            .into_inner()
+            .map_err(|source| Error::io("finishing tar shard", source))?;
+        let writer = sink
+            .into_inner()
+            .map_err(|source| Error::io("finishing tar compression", source))?;
+        self.finished = true;
+        Ok(writer)
     }
 
     fn append_field(&mut self, key: &SampleKey, suffix: &Suffix, data: &[u8]) -> Result<()> {
@@ -785,15 +856,23 @@ impl<W: Write> TarWriter<W> {
             .map_err(|source| Error::io("setting tar entry group", source))?;
         header.set_cksum();
 
-        self.archive
+        self.archive_mut()?
             .append(&header, data)
             .map_err(|source| Error::io("writing tar entry", source))
+    }
+
+    fn archive_mut(&mut self) -> Result<&mut ::tar::Builder<Sink<W>>> {
+        self.archive
+            .as_mut()
+            .ok_or_else(|| Error::invalid_config("tar writer stream has already been consumed"))
     }
 }
 
 impl<W: Write> Drop for TarWriter<W> {
     fn drop(&mut self) {
-        let _ = self.finish();
+        if self.archive.is_some() {
+            let _ = self.finish();
+        }
     }
 }
 

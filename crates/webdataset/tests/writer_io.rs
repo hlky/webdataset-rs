@@ -2,11 +2,29 @@ mod common;
 
 use std::fs;
 use std::fs::File;
+use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use webdataset::{
     Compression, Error, Result, ShardWriter, Suffix, TarWriter, UrlSpec, WriteSample, read_samples,
+    read_samples_from_reader,
 };
+
+#[derive(Debug, Default)]
+struct FlushFailWriter {
+    bytes: Vec<u8>,
+}
+
+impl Write for FlushFailWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::other("synthetic flush failure"))
+    }
+}
 
 #[test]
 fn boxed_tar_writer_round_trips_local_path() -> Result<()> {
@@ -29,6 +47,142 @@ fn boxed_tar_writer_round_trips_local_path() -> Result<()> {
     assert_eq!(samples[0].field(&text), Some(&b"boxed writer"[..]));
 
     fs::remove_file(&path).expect("remove temp tar");
+    Ok(())
+}
+
+#[test]
+fn injected_writer_preserves_builder_options_and_bytes() -> Result<()> {
+    let path = common::temp_path("webdataset-rs-injected-writer", "tar");
+    let mut sample = WriteSample::new("sample")?;
+    sample.insert("txt", "injected writer")?;
+
+    let mut file_writer = TarWriter::builder(&path)
+        .compression(Compression::None)
+        .keep_meta(true)
+        .mode(0o640)
+        .user("alice")
+        .group("dataset")
+        .mtime(123)
+        .build()?;
+    file_writer.write(&sample)?;
+    file_writer.finish()?;
+    drop(file_writer);
+
+    let mut injected_writer = TarWriter::builder("unused.tar")
+        .compression(Compression::None)
+        .keep_meta(true)
+        .mode(0o640)
+        .user("alice")
+        .group("dataset")
+        .mtime(123)
+        .build_from_writer(Vec::new())?;
+    injected_writer.write(&sample)?;
+    let injected = injected_writer.into_inner()?;
+    let file_bytes = fs::read(&path).expect("read path-based tar");
+
+    assert_eq!(injected, file_bytes);
+
+    fs::remove_file(&path).expect("remove temp tar");
+    Ok(())
+}
+
+#[test]
+fn into_inner_finishes_tar_without_an_explicit_finish() -> Result<()> {
+    let mut sample = WriteSample::new("sample")?;
+    sample.insert("txt", "direct extraction")?;
+    let mut writer = TarWriter::builder("unused.tar")
+        .compression(Compression::None)
+        .mtime(0)
+        .build_from_writer(Vec::new())?;
+    writer.write(&sample)?;
+
+    let bytes = writer.into_inner()?;
+    let samples = read_samples_from_reader(Cursor::new(bytes), "memory.tar")?;
+    let text = Suffix::new("txt")?;
+
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].field(&text), Some(&b"direct extraction"[..]));
+    Ok(())
+}
+
+#[test]
+fn into_inner_after_finish_does_not_change_the_tar_stream() -> Result<()> {
+    let mut sample = WriteSample::new("sample")?;
+    sample.insert("txt", "finished extraction")?;
+    let builder = || {
+        TarWriter::builder("unused.tar")
+            .compression(Compression::None)
+            .mtime(0)
+            .build_from_writer(Vec::new())
+    };
+
+    let mut direct = builder()?;
+    direct.write(&sample)?;
+    let direct = direct.into_inner()?;
+
+    let mut explicitly_finished = builder()?;
+    explicitly_finished.write(&sample)?;
+    explicitly_finished.finish()?;
+    let explicitly_finished = explicitly_finished.into_inner()?;
+
+    assert_eq!(explicitly_finished, direct);
+    Ok(())
+}
+
+#[test]
+fn into_inner_returns_flush_failures() -> Result<()> {
+    let mut sample = WriteSample::new("sample")?;
+    sample.insert("txt", "flush failure")?;
+    let mut writer = TarWriter::from_writer(FlushFailWriter::default());
+    writer.write(&sample)?;
+
+    let error = writer
+        .into_inner()
+        .expect_err("extracting the failing writer must report its flush error");
+
+    assert!(error.to_string().contains("synthetic flush failure"));
+    Ok(())
+}
+
+#[cfg(feature = "gzip")]
+#[test]
+fn injected_writer_into_inner_finishes_compression() -> Result<()> {
+    let mut sample = WriteSample::new("sample")?;
+    sample.insert("txt", "compressed extraction")?;
+    let builder = || TarWriter::builder("unused.tar.gz").build_from_writer(Vec::new());
+
+    let mut direct = builder()?;
+    direct.write(&sample)?;
+    let direct = direct.into_inner()?;
+
+    let mut explicitly_finished = builder()?;
+    explicitly_finished.write(&sample)?;
+    explicitly_finished.finish()?;
+    let explicitly_finished = explicitly_finished.into_inner()?;
+
+    let samples = read_samples_from_reader(Cursor::new(&direct), "memory.tar.gz")?;
+    let text = Suffix::new("txt")?;
+
+    assert_eq!(explicitly_finished, direct);
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].field(&text), Some(&b"compressed extraction"[..]));
+    Ok(())
+}
+
+#[cfg(feature = "gzip")]
+#[test]
+fn compressed_into_inner_returns_underlying_flush_failures() -> Result<()> {
+    let mut sample = WriteSample::new("sample")?;
+    sample.insert("txt", "compressed flush failure")?;
+    let mut writer =
+        TarWriter::builder("unused.tar.gz").build_from_writer(FlushFailWriter::default())?;
+    writer.write(&sample)?;
+
+    let error = writer
+        .into_inner()
+        .expect_err("extracting the compressed writer must report its flush error");
+
+    assert!(error.to_string().contains("synthetic flush failure"));
     Ok(())
 }
 
