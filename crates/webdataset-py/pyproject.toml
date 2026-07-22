@@ -7,7 +7,7 @@ name = "webdataset-rs"
 version = "0.1.0"
 description = "Python bindings for the webdataset Rust crate."
 requires-python = ">=3.9"
-license = "BSD-3-Clause"
+license = "Apache-2.0"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Rust",
